@@ -624,6 +624,49 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    // FORK (Helix 2026-11-20): greedy fast path. At temperature 0 (or top-k 1) the chain ends in the greedy sampler, and
+    // when nothing before it can move the argmax the result is argmax(logits). The normal path fills a full-vocab
+    // candidate array (248K entries on Qwen3.8) and runs the chain over it, ~0.2 ms per row on the host; a DFlash round
+    // does that for every verify row while the GPU idles (nsys: benchmarks/runs/llama-dflash-round-profile-20261120).
+    // Conditions mirror common_sampler_init's greedy choice and exclude everything that can change the argmax
+    // (penalties, DRY, XTC, logit bias, grammar, reasoning budget, mirostat, adaptive-p, infill) plus n_probs (callers then
+    // read the candidate array) and backend-sampled rows. Tie-break = first max (lowest id), as llama_sampler_greedy.
+    // cur_p is left as a 1-entry array holding the chosen token. Env LLAMA_NO_GREEDY_FASTPATH=1 disables it (A/B).
+    {
+        static const bool disabled = getenv("LLAMA_NO_GREEDY_FASTPATH") != nullptr;
+        const auto & p = gsmpl->params;
+        bool fast = !disabled && rbudget == nullptr && grmr == nullptr && p.mirostat == 0 && p.n_probs == 0 && !p.samplers.empty() &&
+                    ((p.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && p.temp <= 0.0f && p.dynatemp_range == 0.0f) ||
+                     (p.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && p.top_k == 1)) &&
+                    p.logit_bias.empty() && p.logit_bias_eog.empty() &&
+                    llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+                    llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr;
+        for (const auto s : p.samplers) {
+            if (!fast) { break; }
+            switch (s) {
+                case COMMON_SAMPLER_TYPE_PENALTIES:  fast = p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f); break;
+                case COMMON_SAMPLER_TYPE_DRY:        fast = p.dry_multiplier == 0.0f; break;
+                case COMMON_SAMPLER_TYPE_XTC:        fast = p.xtc_probability <= 0.0f; break;
+                case COMMON_SAMPLER_TYPE_INFILL:
+                case COMMON_SAMPLER_TYPE_ADAPTIVE_P: fast = false; break;
+                default: break; // top-k / top-p / min-p / typical / top-n-sigma / temperature never drop the max
+            }
+        }
+        if (fast) {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            GGML_ASSERT(logits != nullptr);
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            int best = 0;
+            for (int i = 1; i < n_vocab; ++i) {
+                if (logits[i] > logits[best]) { best = i; }
+            }
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ best, logits[best], 1.0f };
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return best;
+        }
+    }
+
     gsmpl->set_logits(ctx, idx);
 
     // Check if a backend sampler has already sampled a token in which case we
