@@ -611,7 +611,28 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// FORK (Helix 2026-11-20) TEST INSTRUMENT, env LLAMA_SAMPLE_STATS=1: every 1000 calls log how many took the greedy fast
+// path and the mean host time spent in sampling AFTER the context sync (so GPU wait is excluded).
+static long      g_smp_calls = 0, g_smp_fast = 0;
+static long long g_smp_us    = 0;
+static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first);
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    static const bool stats = getenv("LLAMA_SAMPLE_STATS") != nullptr;
+    if (!stats) {
+        return common_sampler_sample_impl(gsmpl, ctx, idx, grammar_first);
+    }
+    llama_synchronize(ctx);
+    const int64_t t0 = ggml_time_us();
+    const llama_token id = common_sampler_sample_impl(gsmpl, ctx, idx, grammar_first);
+    g_smp_us += ggml_time_us() - t0;
+    if (++g_smp_calls % 1000 == 0) {
+        LOG_INF("sample stats: calls %ld, greedy fast path %ld, mean %.1f us/call\n", g_smp_calls, g_smp_fast, (double) g_smp_us / g_smp_calls);
+    }
+    return id;
+}
+
+static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
@@ -638,7 +659,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         bool fast = !disabled && rbudget == nullptr && grmr == nullptr && p.mirostat == 0 && p.n_probs == 0 && !p.samplers.empty() &&
                     ((p.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && p.temp <= 0.0f && p.dynatemp_range == 0.0f) ||
                      (p.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && p.top_k == 1)) &&
-                    p.logit_bias.empty() && p.logit_bias_eog.empty() &&
+                    p.logit_bias.empty() && // (logit_bias_eog is only a cache the server copies INTO logit_bias on ignore_eos)
                     llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
                     llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr;
         for (const auto s : p.samplers) {
@@ -652,6 +673,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                 default: break; // top-k / top-p / min-p / typical / top-n-sigma / temperature never drop the max
             }
         }
+        if (getenv("LLAMA_SAMPLE_STATS") != nullptr && g_smp_calls < 2) {
+            LOG_INF("greedy fast path check: fast=%d rbudget=%d grmr=%d mirostat=%d n_probs=%d back=%d temp=%.3f dyn=%.3f top_k=%d bias=%zu/%zu bk_tok=%d bk_logits=%d pen=%d/%.2f/%.2f/%.2f dry=%.2f xtc=%.2f nsmp=%zu\n",
+                (int) fast, rbudget != nullptr, grmr != nullptr, p.mirostat, p.n_probs, p.samplers.empty() ? -1 : (int) p.samplers.back(),
+                p.temp, p.dynatemp_range, p.top_k, p.logit_bias.size(), p.logit_bias_eog.size(),
+                (int) (llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL), (int) (llama_get_sampled_logits_ith(ctx, idx) != nullptr),
+                p.penalty_last_n, p.penalty_repeat, p.penalty_freq, p.penalty_present, p.dry_multiplier, p.xtc_probability, p.samplers.size());
+        }
         if (fast) {
             const float * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
@@ -663,6 +691,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             gsmpl->cur.resize(1);
             gsmpl->cur[0] = llama_token_data{ best, logits[best], 1.0f };
             cur_p = { gsmpl->cur.data(), 1, 0, true };
+            ++g_smp_fast;
             return best;
         }
     }
