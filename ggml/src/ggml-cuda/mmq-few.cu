@@ -5,6 +5,7 @@
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
+#include <cstdlib>
 #include <type_traits>
 
 // NVIDIA only: the kernel uses the NVIDIA int8 MMA fragment layout and cp.async.
@@ -907,6 +908,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
+    // FORK (helix 2026-11-17): the few-row MMQ path (#31533, extended by #32065) is OFF unless GGML_CUDA_ENABLE_MMQ_FEW is set.
+    // Measured on ONE lane only (Gemma-4 12B NVFP4, 5070 Ti, HK's 8-image OCR call): at upstream 0fb8f1577 (#31533) request 2
+    // looped to max_tokens 1/2 passes, 0/6 with #31533 reverted. Not shown wrong in general. See D:\llm\FORK-PATCHES.md "HELD".
+    static const bool mmq_few_enabled = (getenv("GGML_CUDA_ENABLE_MMQ_FEW") != nullptr);
+    if (!mmq_few_enabled) {
+        return false;
+    }
     const int64_t ncols     = ids ? ids->ne[1] : src1->ne[1];
     const int     min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {

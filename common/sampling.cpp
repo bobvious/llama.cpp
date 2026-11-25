@@ -670,7 +670,9 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
                 case COMMON_SAMPLER_TYPE_XTC:        fast = p.xtc_probability <= 0.0f; break;
                 case COMMON_SAMPLER_TYPE_INFILL:
                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P: fast = false; break;
-                default: break; // top-k / top-p / min-p / typical / top-n-sigma / temperature never drop the max
+                case COMMON_SAMPLER_TYPE_TYPICAL_P:  fast = p.typ_p >= 1.0f; break; // typ_p < 1 can drop the max token (verified 11-21 in llama_sampler_typical_apply)
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: break; // cutoff is max - n*std: the max always survives (verified in llama_sampler_top_n_sigma_apply)
+                default: break; // top-k / top-p / min-p / temperature never drop the max
             }
         }
         if (getenv("LLAMA_SAMPLE_STATS") != nullptr && g_smp_calls < 2) {
