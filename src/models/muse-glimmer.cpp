@@ -94,9 +94,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                     n_embd_head, n_head, n_head_kv, il);
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            // NVFP4 per-tensor scale MUST be passed or these weights run unscaled (~4e-5),
-            // which produces one repeated token forever. See ggml-org/llama.cpp#27178.
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
+            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
             cb(gate, "attn_gate_proj", il);
 
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
@@ -114,7 +112,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
             cur = build_attn(inp_attn,
-                    NULL, NULL, NULL,
+                    NULL, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
@@ -123,7 +121,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+            cur = build_lora_mm(model.layers[il].wo, cur);
             cb(cur, "attn_o_proj", il);
         }
 
@@ -144,11 +142,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         cb(cur, "ffn_norm", il);
 
         // SwiGLU dense FFN
-        // NVFP4 scales passed here too (#27178); mirrors qwen3.cpp.
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
-                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-                model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
+                model.layers[il].ffn_up,   NULL,
+                model.layers[il].ffn_gate, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -172,7 +169,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     res->t_embd = cur;
 
     // lm_head, followed by output multiplier
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
 
     // Final logit tanh softcap (from gemma3.cpp).

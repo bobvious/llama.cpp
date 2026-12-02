@@ -83,13 +83,11 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
         cb(Kcur, "Kcur_rope", il);
 
         cur = build_attn(inp_attn,
-                nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         cb(cur, "attn_out", il);
 
-        // NVFP4 per-tensor scale MUST be passed or these weights run unscaled (~4e-5),
-        // which produces one repeated token forever. See ggml-org/llama.cpp#27178.
-        ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
+        ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
         gate = ggml_sigmoid(ctx0, gate);
         cb(gate, "attn_gate", il);
 
@@ -100,7 +98,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
         cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head_i, n_tokens_i);
         cb(cur, "attn_gated", il);
 
-        cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+        cur = build_lora_mm(model.layers[il].wo, cur);
         cb(cur, "attn_out_proj", il);
 
         if (il == n_layer - 1 && inp_out_ids) {
@@ -114,11 +112,10 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        // NVFP4 scales passed here too (#27178); mirrors qwen3.cpp and muse-glimmer.cpp.
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   nullptr, model.layers[il].ffn_up_s,
-                model.layers[il].ffn_gate, nullptr, model.layers[il].ffn_gate_s,
-                model.layers[il].ffn_down, nullptr, model.layers[il].ffn_down_s,
+                model.layers[il].ffn_up, nullptr,
+                model.layers[il].ffn_gate, nullptr,
+                model.layers[il].ffn_down, nullptr,
                 nullptr,
                 LLM_FFN_GELU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -134,7 +131,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
