@@ -3,6 +3,7 @@
 #include "llama-ext.h"
 #include "llama-impl.h"
 
+#include <cstring>
 #include <map>
 #include <vector>
 
@@ -1472,6 +1473,49 @@ llm_arch llm_arch_from_string(const std::string & name) {
 
 const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor) {
     return LLM_TENSOR_INFOS.at(tensor);
+}
+
+// fork (NVFP4 side-cars, #28898): would the loader create a "<base>.scale" slot for this tensor name in this arch?
+// Mirrors llama_model::create_tensor (src/llama-model.cpp: suffix "weight", op MUL_MAT/MUL_MAT_ID, not TENSOR_NO_SCALE).
+// A name is matched against every LLM_TENSOR_NAMES pattern ("%d" = one or more digits); it takes a scale only if it matches at
+// least one pattern and EVERY match is a matmul (names shared with a GET_ROWS identity, e.g. CLEF's lexical "output", are
+// resolved by arch). Unknown names -> false (conservative: the caller falls back to a scale-free type).
+// TENSOR_NO_SCALE is a create-time flag, not in the table: keep NO_SCALE below in sync with `grep -rn TENSOR_NO_SCALE src/models`.
+static bool llm_tn_pattern_match(const char * pat, const char * s) {
+    while (*pat) {
+        if (pat[0] == '%' && pat[1] == 'd') {
+            if (!(*s >= '0' && *s <= '9')) { return false; }
+            while (*s >= '0' && *s <= '9') { ++s; }
+            pat += 2;
+            continue;
+        }
+        if (*pat != *s) { return false; }
+        ++pat; ++s;
+    }
+    return *s == '\0';
+}
+
+bool llm_tensor_name_takes_scale(llm_arch arch, const std::string & name) {
+    static const char * suffix = ".weight";
+    const size_t ns = strlen(suffix);
+    if (name.size() <= ns || name.compare(name.size() - ns, ns, suffix) != 0) { return false; }
+    const std::string base = name.substr(0, name.size() - ns);
+    bool any = false;
+    for (const auto & kv : LLM_TENSOR_NAMES) {
+        if (!llm_tn_pattern_match(kv.second, base.c_str())) { continue; }
+        const llm_tensor t = kv.first;
+        if (t == LLM_TENSOR_OUTPUT_LEXICAL && arch != LLM_ARCH_CLEF) { continue; }   // CLEF-only identity sharing "output"
+        if (t == LLM_TENSOR_OUTPUT && arch == LLM_ARCH_CLEF) { continue; }
+        const auto info = LLM_TENSOR_INFOS.find(t);
+        if (info == LLM_TENSOR_INFOS.end()) { return false; }
+        if (info->second.op != GGML_OP_MUL_MAT && info->second.op != GGML_OP_MUL_MAT_ID) { return false; }
+        // TENSOR_NO_SCALE create sites (src/models/*.cpp)
+        if (t == LLM_TENSOR_FFN_GATE_INP && arch == LLM_ARCH_GEMMA4) { return false; }   // gemma4.cpp
+        if (t == LLM_TENSOR_LOOP_MSG_QUERY || t == LLM_TENSOR_OUTPUT_RES_QUERY || t == LLM_TENSOR_ATTN_REL_BIAS ||
+            t == LLM_TENSOR_ATTN_RES_QUERY || t == LLM_TENSOR_FFN_RES_QUERY || t == LLM_TENSOR_CCA_CONV_GRP) { return false; }   // inkling2*, zaya1
+        any = true;
+    }
+    return any;
 }
 
 bool llm_arch_is_recurrent(const llm_arch & arch) {

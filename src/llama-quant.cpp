@@ -488,6 +488,13 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
 
 // incompatible tensor shapes are handled here - fallback to a compatible type
 static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
+    // fork (#28898): NVFP4 needs a "<base>.scale", which the loader only pairs with a matmul weight that takes one
+    // (llm_tensor_name_takes_scale mirrors create_tensor); anything else falls back BEFORE planning/registration.
+    if (target_type == GGML_TYPE_NVFP4 && !llm_tensor_name_takes_scale(qs.model.arch, t->name)) {
+        ++qs.n_fallback;
+        LLAMA_LOG_WARN("warning: %-36s - cannot take an NVFP4 weight scale (embedding / no-scale weight, #28898) -> using Q8_0 rules\n", t->name);
+        return tensor_type_fallback(qs, t, GGML_TYPE_Q8_0);
+    }
     const int64_t ncols = t->ne[0];
     const int64_t qk_k = ggml_blck_size(target_type);
     if (ncols % qk_k == 0) { return target_type; } // this tensor's shape is compatible with this quant
@@ -795,9 +802,9 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
         const bool named = std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        if (!named) { return params->token_embedding_type; }
+        if (!named) { return tensor_type_fallback(qs, tensor, params->token_embedding_type); }
     }
-    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return params->output_tensor_type; }
+    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return tensor_type_fallback(qs, tensor, params->output_tensor_type); }
 
     ggml_type new_type = default_type;
 
@@ -3399,6 +3406,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     std::vector<gguf_context_ptr> ctx_outs(n_split);
     ctx_outs[0] = std::move(ctx_out);
+    for (auto & c : ctx_outs) { if (!c) { c.reset(gguf_init_empty()); } }   // fork: registration moved below the split-KV block
 
     // flag for --dry-run
     bool will_require_imatrix = false;
@@ -3456,6 +3464,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!no_imatrix.empty()) {
             LLAMA_LOG_WARN("%s: %zu quantizable tensors have no imatrix data:\n", __func__, no_imatrix.size());
             for (const auto & name : no_imatrix) { LLAMA_LOG_WARN("%s:     %s\n", __func__, name.c_str()); }
+        }
+    }
+
+    {   // fork: padding below uses the context's default alignment; a copied non-default general.alignment would mismatch it
+        const int64_t ak = gguf_find_key(ctx_outs[0].get(), "general.alignment");
+        if (ak >= 0 && gguf_get_val_u32(ctx_outs[0].get(), ak) != GGUF_DEFAULT_ALIGNMENT) {
+            throw std::runtime_error("input declares a non-default general.alignment; llama-quantize does not support it");
         }
     }
 
@@ -3578,18 +3593,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     int n_scales_added = 0;
     {
         auto ends_with = [](const std::string & a, const char * b) { const size_t n = strlen(b); return a.size() >= n && a.compare(a.size() - n, n, b) == 0; };
-        auto contains  = [](const std::string & a, const char * b) { return a.find(b) != std::string::npos; };
-        auto never_scaled = [&](const std::string & n) {   // keep in sync with GET_ROWS embeddings and TENSOR_NO_SCALE in src/models/*.cpp
-            return contains(n, "token_embd") || contains(n, "tok_embd") ||
-                   contains(n, "attn_rel_bias") || contains(n, "attn_res_query") || contains(n, "ffn_res_query") || contains(n, "ffn_gate_inp");
-        };
+        auto never_scaled = [&](const std::string & n) { return !llm_tensor_name_takes_scale(model->arch, n); };   // loader rule
         std::unordered_set<std::string> out_names;   // output (post-prune, remapped) names: the only valid existence check
         for (const auto * it : tensors) { out_names.insert(ggml_get_name(it->tensor)); }
         for (size_t i = 0; i < tensors.size(); ++i) {
             const auto * it = tensors[i];
             const ggml_tensor * tensor = it->tensor;
             const uint16_t i_split = params->keep_split ? it->idx : 0;
-            if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
             gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
             if (metadata[i].target_type != GGML_TYPE_NVFP4) { continue; }
@@ -3705,6 +3715,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             }
             total_size_org += tensor_size;
             total_size_new += new_size;
+            if (tm.add_scale) { total_size_new += sizeof(float); }   // fork: side-car payload
         } else {
             // no --dry-run, perform quantization
             if (!quantize) {
@@ -3825,6 +3836,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 const float one = 1.0f;
                 fout.write((const char *) &one, sizeof(one));
                 zeros(fout, GGML_PAD(sizeof(one), align) - sizeof(one));
+                total_size_new += sizeof(one);
             }
 
             // unmap the tensor to free memory
