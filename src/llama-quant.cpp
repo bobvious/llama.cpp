@@ -224,6 +224,7 @@ struct tensor_metadata {
     std::string     remapped_imatrix_name;
     bool            allows_quantization;
     bool            requires_imatrix;
+    bool            add_scale = false; // fork: emit a "<name>.scale" = 1.0 side-car after this tensor (NVFP4, #28898)
 };
 
 // dequantization
@@ -3401,6 +3402,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     // flag for --dry-run
     bool will_require_imatrix = false;
 
+    // fork: metadata-only context for the NVFP4 ".scale" side-cars (data written in the main loop, 4 bytes each)
+    ggml_context_ptr ctx_scales { ggml_init({ /*.mem_size =*/ ggml_tensor_overhead() * (tensors.size() + 1), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true }) };
+    int n_scales_added = 0;
+
     // preliminary iteration over all weights
     for (size_t i = 0; i < tensors.size(); ++i) {
         const auto * it = tensors[i];
@@ -3422,8 +3427,23 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
 
         if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type)) {
-            throw std::runtime_error(format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
-                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
+            // FORK (2026-12-02, Bob: make our NVFP4 quants loadable by #28898+): our NVFP4 blocks carry their full magnitude in
+            // the E4M3 block scales (the pre-#28898 contract: missing scale == 1.0), so the required per-tensor side-car is a
+            // scalar F32 1.0 -> numerics identical to the pre-#28898 path. F8_E4M3 has no such encoder here: keep upstream's refusal.
+            if (metadata[i].target_type != GGML_TYPE_NVFP4) {
+                throw std::runtime_error(format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
+                    metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
+            }
+            std::string sname = metadata[i].name;
+            if (sname.size() > 7 && sname.compare(sname.size() - 7, 7, ".weight") == 0) { sname.resize(sname.size() - 7); }
+            sname += ".scale";
+            if (!ml.get_tensor_meta(sname.c_str())) {
+                ggml_tensor * st = ggml_new_tensor_1d(ctx_scales.get(), GGML_TYPE_F32, 1);
+                ggml_set_name(st, sname.c_str());
+                gguf_add_tensor(ctx_outs[i_split].get(), st);
+                metadata[i].add_scale = true;
+                n_scales_added++;
+            }
         }
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
@@ -3753,12 +3773,20 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             // tensor data is already written, add the padding
             zeros(fout, GGML_PAD(new_size, align) - new_size);
 
+            if (tm.add_scale) { // fork: the "<name>.scale" registered right after this tensor in the preliminary loop
+                GGML_ASSERT(new_type == GGML_TYPE_NVFP4 && "scale side-car registered but the tensor did not become NVFP4");
+                const float one = 1.0f;
+                fout.write((const char *) &one, sizeof(one));
+                zeros(fout, GGML_PAD(sizeof(one), align) - sizeof(one));
+            }
+
             // unmap the tensor to free memory
             if (ml.use_mmap) { ml.unmap_weight(weight); }
         }
     }
 
     if (!params->dry_run) { close_ofstream(); }
+    if (n_scales_added > 0) { LLAMA_LOG_INFO("%s: added %d NVFP4 weight-scale side-cars (= 1.0)\n", __func__, n_scales_added); }
 
     LLAMA_LOG_INFO("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/1024.0/1024.0, total_size_org*8.0/ml.n_elements);
     LLAMA_LOG_INFO("%s: quant size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_new/1024.0/1024.0, total_size_new*8.0/ml.n_elements);
