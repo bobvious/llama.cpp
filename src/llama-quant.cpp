@@ -3467,10 +3467,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
-    {   // fork: padding below uses the context's default alignment; a copied non-default general.alignment would mismatch it
+    {   // fork: the output is written with the default alignment; a copied non-default general.alignment would mismatch that
+        // padding (unreadable output). Normalize: drop the copied key so the output declares, and uses, the default (review 3).
         const int64_t ak = gguf_find_key(ctx_outs[0].get(), "general.alignment");
         if (ak >= 0 && gguf_get_val_u32(ctx_outs[0].get(), ak) != GGUF_DEFAULT_ALIGNMENT) {
-            throw std::runtime_error("input declares a non-default general.alignment; llama-quantize does not support it");
+            LLAMA_LOG_WARN("%s: input declares general.alignment = %u; the output uses the default %d\n",
+                __func__, gguf_get_val_u32(ctx_outs[0].get(), ak), GGUF_DEFAULT_ALIGNMENT);
+            gguf_remove_key(ctx_outs[0].get(), "general.alignment");
         }
     }
 
