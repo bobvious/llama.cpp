@@ -1740,6 +1740,10 @@ json oaicompat_chat_params_parse(
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
         if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
+            // The template reads enable_thinking from the kwargs when they carry it (--reasoning on puts "true"
+            // there for every request), and the kwargs are merged over inputs.enable_thinking. Without this
+            // line the request asked for thinking off and the template still rendered thinking on.
+            inputs.chat_template_kwargs["enable_thinking"] = "false";
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
                 inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
