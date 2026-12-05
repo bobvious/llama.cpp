@@ -1241,6 +1241,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     const std::optional<json> & tools_override,
     const std::optional<json> & additional_context) {
     jinja::context ctx(tmpl.source());
+    // One timestamp per request: strftime_now() must return the same value in every render of the same
+    // inputs. The generation prompt is the diff of two renders; a clock tick between them (a template that
+    // prints the minute) made the diff start inside the date text, and the parser then rejected the output.
+    ctx.current_time = std::chrono::system_clock::to_time_t(inputs.now);
 
     // messages_override is already built for this template, do not touch its content parts
     json inp = json{
