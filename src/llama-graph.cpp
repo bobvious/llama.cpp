@@ -17,8 +17,10 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
@@ -2531,6 +2533,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // When LLAMA_MOE_K_TRAIN is set to k_train (> 0, != n_expert_used) and norm_w is true,
     // normalize top-r weights by sum(top-k_train) instead of sum(top-r), scaling weights by
     // alpha = sum(top-r) / sum(top-k_train) for both r > k_train and r < k_train.
+    // Note: relies on ggml_argsort_top_k (and fused CUDA topk-moe) emitting experts in descending order.
     static const int64_t k_train_env = []() -> int64_t {
         const char * s = std::getenv("LLAMA_MOE_K_TRAIN");
         if (!s || !*s) {
@@ -2540,27 +2543,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         errno = 0;
         long long v = std::strtoll(s, &end, 10);
         if (errno != 0 || end == s || *end != '\0' || v <= 0) {
-            LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_MOE_K_TRAIN='%s' (expected positive integer)\n", __func__, s);
+            LLAMA_LOG_WARN("build_moe_ffn: ignoring invalid LLAMA_MOE_K_TRAIN='%s' (expected positive integer)\n", s);
             return 0;
         }
-        LLAMA_LOG_INFO("%s: LLAMA_MOE_K_TRAIN=%lld enabled (Watch Your Norms Eq. 4 token_alpha)\n", __func__, v);
         return (int64_t) v;
     }();
 
+    const int64_t k_train_max = (hparams.n_expert_groups > 1 && n_tokens > 0)
+        ? (int64_t) hparams.n_group_used * (n_expert / hparams.n_expert_groups)
+        : selection_probs->ne[0];
+
     const bool use_token_alpha =
         norm_w &&
+        n_tokens > 0 &&
         gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT &&
         selected_experts_in == nullptr &&
         k_train_env > 0 &&
         k_train_env != n_expert_used &&
-        k_train_env <= selection_probs->ne[0];
+        k_train_env <= k_train_max;
 
-    if (k_train_env > 0 && k_train_env > selection_probs->ne[0]) {
-        static bool warned_oob = false;
-        if (!warned_oob) {
-            warned_oob = true;
-            LLAMA_LOG_WARN("%s: LLAMA_MOE_K_TRAIN=%" PRId64 " exceeds selection_probs->ne[0]=%" PRId64 "; disabling token_alpha\n",
-                           __func__, k_train_env, selection_probs->ne[0]);
+    if (use_token_alpha) {
+        static std::atomic_bool logged_active{false};
+        if (!logged_active.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_K_TRAIN=%" PRId64 " active for n_expert_used=%" PRId64 " (Watch Your Norms Eq. 4 token_alpha)\n",
+                           __func__, k_train_env, n_expert_used);
+        }
+    } else if (k_train_env > 0 && k_train_env > k_train_max) {
+        static std::atomic_bool warned_oob{false};
+        if (!warned_oob.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_K_TRAIN=%" PRId64 " exceeds selectable experts=%" PRId64 "; disabling token_alpha\n",
+                           __func__, k_train_env, k_train_max);
         }
     }
 
