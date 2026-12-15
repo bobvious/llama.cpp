@@ -18,7 +18,9 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -2525,11 +2527,56 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // FORK (Watch Your Norms, arXiv:2612.13386, Eq. 4): opt-in per-token alpha MoE routing.
+    // When LLAMA_MOE_K_TRAIN is set to k_train (> 0, != n_expert_used) and norm_w is true,
+    // normalize top-r weights by sum(top-k_train) instead of sum(top-r), scaling weights by
+    // alpha = sum(top-r) / sum(top-k_train) for both r > k_train and r < k_train.
+    static const int64_t k_train_env = []() -> int64_t {
+        const char * s = std::getenv("LLAMA_MOE_K_TRAIN");
+        if (!s || !*s) {
+            return 0;
+        }
+        char * end = nullptr;
+        errno = 0;
+        long long v = std::strtoll(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0' || v <= 0) {
+            LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_MOE_K_TRAIN='%s' (expected positive integer)\n", __func__, s);
+            return 0;
+        }
+        LLAMA_LOG_INFO("%s: LLAMA_MOE_K_TRAIN=%lld enabled (Watch Your Norms Eq. 4 token_alpha)\n", __func__, v);
+        return (int64_t) v;
+    }();
+
+    const bool use_token_alpha =
+        norm_w &&
+        gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT &&
+        selected_experts_in == nullptr &&
+        k_train_env > 0 &&
+        k_train_env != n_expert_used &&
+        k_train_env <= selection_probs->ne[0];
+
+    if (k_train_env > 0 && k_train_env > selection_probs->ne[0]) {
+        static bool warned_oob = false;
+        if (!warned_oob) {
+            warned_oob = true;
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_K_TRAIN=%" PRId64 " exceeds selection_probs->ne[0]=%" PRId64 "; disabling token_alpha\n",
+                           __func__, k_train_env, selection_probs->ne[0]);
+        }
+    }
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
+    ggml_tensor * top_k_train      = nullptr;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        if (use_token_alpha && k_train_env > n_expert_used) {
+            // r < k_train: sort top-k_train once, slice top-r for expert execution, keep top-k_train for Eq. 4 denominator
+            top_k_train = ggml_argsort_top_k(ctx0, selection_probs, k_train_env); // [k_train_env, n_tokens]
+            cb(top_k_train->src[0], "ffn_moe_argsort", il);
+            selected_experts = ggml_cont(ctx0, ggml_view_2d(ctx0, top_k_train, n_expert_used, n_tokens, top_k_train->nb[1], 0)); // [n_expert_used, n_tokens]
+        } else {
+            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        }
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
@@ -2539,7 +2586,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    ggml_tensor * weights         = nullptr;
+    ggml_tensor * weights_k_train = nullptr;
+    if (top_k_train != nullptr) {
+        weights_k_train = ggml_get_rows(ctx0, probs, top_k_train); // [1, k_train_env, n_tokens]
+        weights_k_train = ggml_reshape_2d(ctx0, weights_k_train, k_train_env, n_tokens); // [k_train_env, n_tokens]
+        weights = ggml_cont(ctx0, ggml_view_2d(ctx0, weights_k_train, n_expert_used, n_tokens, weights_k_train->nb[1], 0)); // [n_expert_used, n_tokens]
+        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens); // [1, n_expert_used, n_tokens]
+    } else {
+        weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    }
     cb(weights, "ffn_moe_weights", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2559,7 +2615,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (norm_w) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        ggml_tensor * weights_for_sum = weights;
+        if (use_token_alpha) {
+            if (k_train_env < n_expert_used) {
+                weights_for_sum = ggml_cont(ctx0, ggml_view_2d(ctx0, weights, k_train_env, n_tokens, weights->nb[1], 0));
+            } else if (weights_k_train != nullptr) {
+                weights_for_sum = weights_k_train;
+            }
+        }
+
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights_for_sum); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {
